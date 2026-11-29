@@ -22,6 +22,7 @@ from .cosmos3.configuration_cosmos3 import (
     Cosmos3NanoConfig as Cosmos3NanoConfig,
 )
 from .diffusion.configuration_diffusion import DiffusionConfig as DiffusionConfig
+from .diffusion.configuration_folded_diffusion import FoldedDiffusionConfig as FoldedDiffusionConfig
 from .dm05.configuration_dm05 import DM05Config as DM05Config
 from .eo1.configuration_eo1 import EO1Config as EO1Config
 from .evo1.configuration_evo1 import Evo1Config as Evo1Config

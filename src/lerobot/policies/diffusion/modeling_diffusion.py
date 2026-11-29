@@ -82,9 +82,12 @@ class DiffusionPolicy(PreTrainedPolicy):
         # queues are populated during rollout of the policy, they contain the n latest observations and actions
         self._queues: dict[str, deque[Tensor]] = {}
 
-        self.diffusion = DiffusionModel(config)
+        self.diffusion = self._make_diffusion_model(config)
 
         self.reset()
+
+    def _make_diffusion_model(self, config: DiffusionConfig) -> "DiffusionModel":
+        return DiffusionModel(config)
 
     def get_optim_params(self) -> dict:
         return self.diffusion.parameters()
@@ -215,14 +218,7 @@ class DiffusionModel(nn.Module):
         # Build observation encoders (depending on which observations are provided).
         global_cond_dim = robot_state_feature.shape[0]
         if self.config.image_features:
-            num_images = len(self.config.image_features)
-            if self.config.use_separate_rgb_encoder_per_camera:
-                encoders = [DiffusionRgbEncoder(config) for _ in range(num_images)]
-                self.rgb_encoder = nn.ModuleList(encoders)
-                global_cond_dim += encoders[0].feature_dim * num_images
-            else:
-                self.rgb_encoder = DiffusionRgbEncoder(config)
-                global_cond_dim += self.rgb_encoder.feature_dim * num_images
+            global_cond_dim += self._configure_rgb_encoder()
         if self.config.env_state_feature:
             global_cond_dim += self.config.env_state_feature.shape[0]
 
@@ -248,6 +244,15 @@ class DiffusionModel(nn.Module):
             self.num_inference_steps = self.noise_scheduler.config.num_train_timesteps
         else:
             self.num_inference_steps = config.num_inference_steps
+
+    def _configure_rgb_encoder(self) -> int:
+        num_images = len(self.config.image_features)
+        if self.config.use_separate_rgb_encoder_per_camera:
+            encoders = [DiffusionRgbEncoder(self.config) for _ in range(num_images)]
+            self.rgb_encoder = nn.ModuleList(encoders)
+            return encoders[0].feature_dim * num_images
+        self.rgb_encoder = DiffusionRgbEncoder(self.config)
+        return self.rgb_encoder.feature_dim * num_images
 
     # ========= inference  ============
     def conditional_sample(
@@ -286,37 +291,22 @@ class DiffusionModel(nn.Module):
 
         return sample
 
+    def _encode_images(self, images: Tensor) -> Tensor:
+        batch_size, n_obs_steps = images.shape[:2]
+        if self.config.use_separate_rgb_encoder_per_camera:
+            images_per_camera = einops.rearrange(images, "b s n ... -> n (b s) ...")
+            features = torch.cat(
+                [encoder(camera) for encoder, camera in zip(self.rgb_encoder, images_per_camera, strict=True)]
+            )
+            return einops.rearrange(features, "(n b s) ... -> b s (n ...)", b=batch_size, s=n_obs_steps)
+        features = self.rgb_encoder(einops.rearrange(images, "b s n ... -> (b s n) ..."))
+        return einops.rearrange(features, "(b s n) ... -> b s (n ...)", b=batch_size, s=n_obs_steps)
+
     def _prepare_global_conditioning(self, batch: dict[str, Tensor]) -> Tensor:
         """Encode image features and concatenate them all together along with the state vector."""
-        batch_size, n_obs_steps = batch[OBS_STATE].shape[:2]
         global_cond_feats = [batch[OBS_STATE]]
-        # Extract image features.
         if self.config.image_features:
-            if self.config.use_separate_rgb_encoder_per_camera:
-                # Combine batch and sequence dims while rearranging to make the camera index dimension first.
-                images_per_camera = einops.rearrange(batch[OBS_IMAGES], "b s n ... -> n (b s) ...")
-                img_features_list = torch.cat(
-                    [
-                        encoder(images)
-                        for encoder, images in zip(self.rgb_encoder, images_per_camera, strict=True)
-                    ]
-                )
-                # Separate batch and sequence dims back out. The camera index dim gets absorbed into the
-                # feature dim (effectively concatenating the camera features).
-                img_features = einops.rearrange(
-                    img_features_list, "(n b s) ... -> b s (n ...)", b=batch_size, s=n_obs_steps
-                )
-            else:
-                # Combine batch, sequence, and "which camera" dims before passing to shared encoder.
-                img_features = self.rgb_encoder(
-                    einops.rearrange(batch[OBS_IMAGES], "b s n ... -> (b s n) ...")
-                )
-                # Separate batch dim and sequence dim back out. The camera index dim gets absorbed into the
-                # feature dim (effectively concatenating the camera features).
-                img_features = einops.rearrange(
-                    img_features, "(b s n) ... -> b s (n ...)", b=batch_size, s=n_obs_steps
-                )
-            global_cond_feats.append(img_features)
+            global_cond_feats.append(self._encode_images(batch[OBS_IMAGES]))
 
         if self.config.env_state_feature:
             global_cond_feats.append(batch[OBS_ENV_STATE])
@@ -490,13 +480,10 @@ class SpatialSoftmax(nn.Module):
         return feature_keypoints
 
 
-class DiffusionRgbEncoder(nn.Module):
-    """Encodes an RGB image into a 1D feature vector.
+class DiffusionRgbBackbone(nn.Module):
+    """Resize and crop images, then extract a ResNet feature grid."""
 
-    Includes the ability to normalize and crop the image first.
-    """
-
-    def __init__(self, config: DiffusionConfig):
+    def __init__(self, config: DiffusionConfig, *, num_stacked_views: int = 1) -> None:
         super().__init__()
         # Set up optional preprocessing.
         if config.resize_shape is not None:
@@ -520,6 +507,24 @@ class DiffusionRgbEncoder(nn.Module):
         backbone_model = getattr(torchvision.models, config.vision_backbone)(
             weights=config.pretrained_backbone_weights
         )
+        if num_stacked_views > 1:
+            conv = backbone_model.conv1
+            widened = nn.Conv2d(
+                conv.in_channels * num_stacked_views,
+                conv.out_channels,
+                conv.kernel_size,
+                stride=conv.stride,
+                padding=conv.padding,
+                dilation=conv.dilation,
+                groups=conv.groups,
+                bias=conv.bias is not None,
+                padding_mode=conv.padding_mode,
+            )
+            with torch.no_grad():
+                widened.weight.copy_(conv.weight.repeat(1, num_stacked_views, 1, 1) / num_stacked_views)
+                if widened.bias is not None and conv.bias is not None:
+                    widened.bias.copy_(conv.bias)
+            backbone_model.conv1 = widened
         # Note: This assumes that the layer4 feature map is children()[-3]
         # TODO(alexander-soare): Use a safer alternative.
         self.backbone = nn.Sequential(*(list(backbone_model.children())[:-2]))
@@ -547,20 +552,15 @@ class DiffusionRgbEncoder(nn.Module):
             dummy_shape_h_w = config.resize_shape
         else:
             dummy_shape_h_w = images_shape[1:]
-        dummy_shape = (1, images_shape[0], *dummy_shape_h_w)
-        feature_map_shape = get_output_shape(self.backbone, dummy_shape)[1:]
-
-        self.pool = SpatialSoftmax(feature_map_shape, num_kp=config.spatial_softmax_num_keypoints)
-        self.feature_dim = config.spatial_softmax_num_keypoints * 2
-        self.out = nn.Linear(config.spatial_softmax_num_keypoints * 2, self.feature_dim)
-        self.relu = nn.ReLU()
+        dummy_shape = (1, images_shape[0] * num_stacked_views, *dummy_shape_h_w)
+        self.feature_map_shape = get_output_shape(self.backbone, dummy_shape)[1:]
 
     def forward(self, x: Tensor) -> Tensor:
         """
         Args:
             x: (B, C, H, W) image tensor with pixel values in [0, 1].
         Returns:
-            (B, D) image feature.
+            (B, C, H, W) feature grid.
         """
         # Preprocess: resize if configured, then crop if configured.
 
@@ -572,8 +572,21 @@ class DiffusionRgbEncoder(nn.Module):
             else:
                 # Always use center crop for eval.
                 x = self.center_crop(x)
-        # Extract backbone feature.
-        x = torch.flatten(self.pool(self.backbone(x)), start_dim=1)
+        return self.backbone(x)
+
+
+class DiffusionRgbEncoder(DiffusionRgbBackbone):
+    """Encode an RGB image into a 1D feature vector."""
+
+    def __init__(self, config: DiffusionConfig) -> None:
+        super().__init__(config)
+        self.pool = SpatialSoftmax(self.feature_map_shape, num_kp=config.spatial_softmax_num_keypoints)
+        self.feature_dim = config.spatial_softmax_num_keypoints * 2
+        self.out = nn.Linear(self.feature_dim, self.feature_dim)
+        self.relu = nn.ReLU()
+
+    def forward(self, x: Tensor) -> Tensor:
+        x = torch.flatten(self.pool(super().forward(x)), start_dim=1)
         # Final linear layer with non-linearity.
         x = self.relu(self.out(x))
         return x

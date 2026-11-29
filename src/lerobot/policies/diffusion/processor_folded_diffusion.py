@@ -1,0 +1,3 @@
+from .processor_diffusion import make_diffusion_pre_post_processors
+
+make_folded_diffusion_pre_post_processors = make_diffusion_pre_post_processors
