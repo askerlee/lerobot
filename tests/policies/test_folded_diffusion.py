@@ -54,7 +54,7 @@ def test_folded_diffusion_training_and_rollout(mode: str) -> None:
         four_cams_overlay_ablation="alt-sum" if mode == "alt-sum" else None,
         swin_after_tokenization=mode not in ("early", "disabled"),
         sep_swin_for_views=mode == "late",
-        swin_mlp_ratio=4.0 if mode == "full-swin" else 0.0,
+        **({"swin_mlp_ratio": 4.0} if mode == "full-swin" else {}),
         use_separate_rgb_encoder_per_camera=mode != "early",
     )
     assert isinstance(config, FoldedDiffusionConfig)

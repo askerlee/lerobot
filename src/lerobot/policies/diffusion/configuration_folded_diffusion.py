@@ -11,8 +11,9 @@ from .configuration_diffusion import DiffusionConfig
 class FoldedDiffusionConfig(DiffusionConfig):
     """Diffusion with FoldedACT-style visual conditioning.
 
-    Swin runs on the ResNet feature grid before overlay and folding. Set
-    `swin_mlp_ratio=0` for attention only, or disable both Swin switches to omit it.
+    Attention-only Swin (`swin_mlp_ratio=0.0`) runs on the ResNet feature grid before
+    overlay and folding by default; set `swin_mlp_ratio > 0` to include the Swin MLP,
+    or disable both Swin switches to omit Swin entirely.
     Late overlay sums grids; early overlay stacks the RGB channels before ResNet.
     """
 
@@ -23,7 +24,7 @@ class FoldedDiffusionConfig(DiffusionConfig):
     four_cams_overlay_ablation: str | None = None
     early_camera_overlay: bool = False
     sep_swin_for_views: bool = False
-    swin_mlp_ratio: float = 4.0
+    swin_mlp_ratio: float = 0.0
 
     @property
     def use_swin(self) -> bool:
