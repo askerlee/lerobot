@@ -159,7 +159,7 @@ class DiffusionConfig(PreTrainedConfig):
     optimizer_lr: float = 1e-4
     optimizer_betas: tuple = (0.95, 0.999)
     optimizer_eps: float = 1e-8
-    optimizer_weight_decay: float = 1e-4
+    optimizer_weight_decay: float = 1e-5
     scheduler_name: str = "cosine"
     scheduler_warmup_steps: int = 500
 
