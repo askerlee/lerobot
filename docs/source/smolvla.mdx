@@ -96,6 +96,18 @@ lerobot-train --help
   </em>
 </p>
 
+### Folded Camera Tokens
+
+To try FoldedACT-style visual token compression, add these flags to the SmolVLA training command:
+
+```bash
+--policy.swin_before_overlay=true --policy.camera_overlay=true --policy.spatial_folding=true
+```
+
+SmolVLA applies a shared, trainable Swin attention block to each camera's projected token grid, overlays adjacent camera pairs in the configured input-feature order, then folds diagonal quadrants together. An unpaired camera is still folded. Missing or masked views do not contribute to the overlay. Use matching square image sizes for paired views (the default resize does this).
+
+The flags are independent and off by default. Enabling them changes the visual prefix, so fine-tune before evaluating. When starting from a standard SmolVLA checkpoint, the Swin block starts with new weights. This reduces the number of tokens the language model receives, not the number of images SigLIP encodes.
+
 ## Evaluate the finetuned model and run it in real-time
 
 Similarly for when recording an episode, it is recommended that you are logged in to the HuggingFace Hub. You can follow the corresponding steps: [Record a dataset](./il_robots#record-a-dataset).

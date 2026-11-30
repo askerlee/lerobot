@@ -54,6 +54,7 @@ policy = SmolVLAPolicy.from_pretrained("lerobot/smolvla_base")
 
 import math
 from collections import deque
+from collections.abc import Iterator
 from typing import Any, Unpack
 
 import torch
@@ -65,6 +66,7 @@ from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LAN
 from lerobot.utils.feature_spec import FeatureSpec
 from lerobot.utils.import_utils import require_package
 
+from ..common.camera_folding import SwinAttentionOnlyBlock, fold_camera_features
 from ..common.flow_matching import (
     FlowConvention,
     euler_integrate,
@@ -356,9 +358,9 @@ class SmolVLAPolicy(PreTrainedPolicy):
     def validate_chunk_input_features(self, features: tuple[FeatureSpec, ...]) -> None:
         """Preserve prepare_images' camera subset, resizing and padding semantics.
 
-        The deployment explicitly selects physical cameras. Missing visual slots
-        remain missing; prepare_images applies the checkpoint's empty-camera limit
-        and masks exactly as in local inference. Never synthesize unmasked cameras.
+        The deployment explicitly selects physical cameras. Missing cameras are
+        masked according to the policy's empty-camera and overlay settings, just
+        as in local inference.
         """
         expected = self.config.input_features or {}
         supplied = {feature.name: feature for feature in features}
@@ -420,6 +422,17 @@ class SmolVLAPolicy(PreTrainedPolicy):
                 mask = torch.ones(bsize, dtype=torch.bool, device=device)
             images.append(img)
             img_masks.append(mask)
+
+        if self.config.camera_overlay and missing_img_keys:
+            by_key = dict(zip(present_img_keys, zip(images, img_masks, strict=True), strict=True))
+            keys = tuple(self.config.image_features)
+            for index, key in enumerate(keys):
+                if key not in by_key:
+                    partner_index = index ^ 1
+                    partner = by_key.get(keys[partner_index]) if partner_index < len(keys) else None
+                    template, template_mask = partner if partner is not None else (images[0], img_masks[0])
+                    by_key[key] = (torch.full_like(template, -1), torch.zeros_like(template_mask))
+            return [by_key[key][0] for key in keys], [by_key[key][1] for key in keys]
 
         # Create image features not present in the batch
         # as fully 0 padded images.
@@ -558,9 +571,13 @@ class VLAFlowMatching(nn.Module):
             expert_width_multiplier=self.config.expert_width_multiplier,
             device=self.config.device if self.config.device is not None else "auto",
         )
-        self.state_proj = nn.Linear(
-            self.config.max_state_dim, self.vlm_with_expert.config.text_config.hidden_size
-        )
+        hidden_size = self.vlm_with_expert.config.text_config.hidden_size
+        self.camera_swin: SwinAttentionOnlyBlock | None = None
+        if config.swin_before_overlay:
+            if hidden_size % config.swin_num_heads:
+                raise ValueError("`swin_num_heads` must divide the VLM text hidden size.")
+            self.camera_swin = SwinAttentionOnlyBlock(hidden_size, config.swin_num_heads, [4, 4], [2, 2])
+        self.state_proj = nn.Linear(self.config.max_state_dim, hidden_size)
         self.action_in_proj = nn.Linear(self.config.max_action_dim, self.vlm_with_expert.expert_hidden_size)
         self.action_out_proj = nn.Linear(self.vlm_with_expert.expert_hidden_size, self.config.max_action_dim)
 
@@ -601,6 +618,40 @@ class VLAFlowMatching(nn.Module):
     def sample_time(self, bsize, device):
         return sample_time_beta(bsize, device, alpha=1.5, beta=1.0, scale=0.999, offset=0.001)
 
+    def _camera_grid(self, image: Tensor) -> Tensor:
+        tokens = self.vlm_with_expert.embed_image(image)
+        side = math.isqrt(tokens.shape[1])
+        if side * side != tokens.shape[1]:
+            raise ValueError("SmolVLA camera folding requires square projected image token grids.")
+        grid = tokens.unflatten(1, (side, side))
+        if self.camera_swin is not None:
+            grid = self.camera_swin(grid.to(self.camera_swin.norm1.weight.dtype)).to(tokens.dtype)
+        return grid.movedim(-1, 1)
+
+    def _image_tokens(self, images: list[Tensor], img_masks: list[Tensor]) -> Iterator[tuple[Tensor, Tensor]]:
+        if not self.config.use_camera_folding:
+            for image, mask in zip(images, img_masks, strict=False):
+                yield self.vlm_with_expert.embed_image(image), mask
+            return
+
+        group_size = 2 if self.config.camera_overlay else 1
+        for start in range(0, len(images), group_size):
+            stop = start + group_size
+            grids = [self._camera_grid(image) for image in images[start:stop]]
+            masks = img_masks[start:stop]
+            grid, mask = grids[0], masks[0]
+            if len(grids) == 2:
+                if grids[0].shape != grids[1].shape:
+                    raise ValueError("Camera overlay requires matching projected image grid shapes.")
+                valid = torch.stack(masks, dim=0)
+                grid = torch.stack(grids, dim=0).masked_fill(~valid[..., None, None, None], 0).sum(dim=0)
+                count = valid.sum(dim=0)
+                grid = grid / count.clamp_min(1).to(grid.dtype).sqrt()[:, None, None, None]
+                mask = count > 0
+            if self.config.spatial_folding:
+                grid = fold_camera_features(grid)
+            yield grid.flatten(2).transpose(1, 2), mask
+
     def embed_prefix(
         self, images, img_masks, lang_tokens, lang_masks, state: torch.Tensor = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -610,37 +661,31 @@ class VLAFlowMatching(nn.Module):
         embs = []
         pad_masks = []
         att_masks = []
-        for _img_idx, (
-            img,
-            img_mask,
-        ) in enumerate(zip(images, img_masks, strict=False)):
+        for img_emb, img_mask in self._image_tokens(images, img_masks):
+            bsize, num_img_embs = img_emb.shape[:2]
             if self.add_image_special_tokens:
                 image_start_token = (
                     self.vlm_with_expert.embed_language_tokens(
                         self.global_image_start_token.to(device=self.vlm_with_expert.vlm.device)
                     )
                     .unsqueeze(0)
-                    .expand(img.shape[0], -1, -1)
+                    .expand(bsize, -1, -1)
                 )
                 image_start_mask = torch.ones_like(
                     image_start_token[:, :, 0], dtype=torch.bool, device=image_start_token.device
                 )
+                if self.config.use_camera_folding:
+                    image_start_mask = image_start_mask & img_mask[:, None]
                 att_masks += [0] * (image_start_mask.shape[-1])
                 embs.append(image_start_token)
                 pad_masks.append(image_start_mask)
-
-            img_emb = self.vlm_with_expert.embed_image(img)
-            img_emb = img_emb
 
             # Normalize image embeddings
             img_emb_dim = img_emb.shape[-1]
             img_emb = img_emb * torch.tensor(img_emb_dim**0.5, dtype=img_emb.dtype, device=img_emb.device)
 
-            bsize, num_img_embs = img_emb.shape[:2]
-            img_mask = img_mask[:, None].expand(bsize, num_img_embs)
-
             embs.append(img_emb)
-            pad_masks.append(img_mask)
+            pad_masks.append(img_mask[:, None].expand(bsize, num_img_embs))
 
             att_masks += [0] * (num_img_embs)
             if self.add_image_special_tokens:
@@ -649,11 +694,13 @@ class VLAFlowMatching(nn.Module):
                         self.image_end_token.to(device=self.vlm_with_expert.vlm.device)
                     )
                     .unsqueeze(0)
-                    .expand(img.shape[0], -1, -1)
+                    .expand(bsize, -1, -1)
                 )
                 image_end_mask = torch.ones_like(
                     image_end_token[:, :, 0], dtype=torch.bool, device=image_end_token.device
                 )
+                if self.config.use_camera_folding:
+                    image_end_mask = image_end_mask & img_mask[:, None]
                 embs.append(image_end_token)
                 pad_masks.append(image_end_mask)
                 att_masks += [0] * (image_end_mask.shape[1])

@@ -107,6 +107,15 @@ class SmolVLAConfig(PreTrainedConfig):
     compile_model: bool = False  # Whether to use torch.compile for model optimization
     compile_mode: str = "max-autotune"  # Torch compile mode
 
+    camera_overlay: bool = False
+    spatial_folding: bool = False
+    swin_before_overlay: bool = False
+    swin_num_heads: int = 8
+
+    @property
+    def use_camera_folding(self) -> bool:
+        return self.camera_overlay or self.spatial_folding or self.swin_before_overlay
+
     def __post_init__(self):
         super().__post_init__()
 
@@ -120,6 +129,8 @@ class SmolVLAConfig(PreTrainedConfig):
             raise NotImplementedError(
                 "`use_delta_joint_actions_aloha` is used by smolvla for aloha real models. It is not ported yet in LeRobot."
             )
+        if self.swin_before_overlay and self.swin_num_heads < 1:
+            raise ValueError("`swin_num_heads` must be positive when Swin is enabled.")
 
     def validate_features(self) -> None:
         if self.input_features is None:

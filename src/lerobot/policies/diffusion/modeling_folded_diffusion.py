@@ -2,37 +2,14 @@ import math
 
 import einops
 import torch
-import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
-from torchvision.models.swin_transformer import ShiftedWindowAttention, SwinTransformerBlock
+from torchvision.models.swin_transformer import SwinTransformerBlock
 
 from ..act.modeling_act import ACTSinusoidalPositionEmbedding2d
+from ..common.camera_folding import SwinAttentionOnlyBlock, fold_camera_features
 from .configuration_diffusion import DiffusionConfig
 from .configuration_folded_diffusion import FoldedDiffusionConfig
 from .modeling_diffusion import DiffusionModel, DiffusionPolicy, DiffusionRgbBackbone, SpatialSoftmax
-
-
-def fold_camera_features(features: Tensor) -> Tensor:
-    """Pack the two scaled diagonal quadrant sums along height, as in FoldedACT."""
-    height, width = features.shape[-2:]
-    if height % 2 or width % 2:
-        features = F.pad(features, (0, width % 2, 0, height % 2))
-    top, bottom = features.chunk(2, dim=-2)
-    top_left, top_right = top.chunk(2, dim=-1)
-    bottom_left, bottom_right = bottom.chunk(2, dim=-1)
-    return torch.cat((top_left + bottom_right, top_right + bottom_left), dim=-2) / math.sqrt(2)
-
-
-class SwinAttentionOnlyBlock(nn.Module):
-    """Shifted-window attention with a residual connection and no MLP."""
-
-    def __init__(self, channels: int) -> None:
-        super().__init__()
-        self.norm1 = nn.LayerNorm(channels)
-        self.attn = ShiftedWindowAttention(dim=channels, num_heads=8, window_size=[4, 4], shift_size=[2, 2])
-
-    def forward(self, grid: Tensor) -> Tensor:
-        return grid + self.attn(self.norm1(grid))
 
 
 class FoldedDiffusionRgbEncoder(nn.Module):
@@ -55,7 +32,7 @@ class FoldedDiffusionRgbEncoder(nn.Module):
             self.position = ACTSinusoidalPositionEmbedding2d(channels // 2)
             for _ in range(num_streams if config.sep_swin_for_views else 1):
                 block = (
-                    SwinAttentionOnlyBlock(channels)
+                    SwinAttentionOnlyBlock(channels, num_heads=8, window_size=[4, 4], shift_size=[2, 2])
                     if config.swin_mlp_ratio == 0
                     else SwinTransformerBlock(
                         dim=channels,
