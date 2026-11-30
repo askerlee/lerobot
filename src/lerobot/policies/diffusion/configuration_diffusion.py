@@ -17,7 +17,7 @@
 from dataclasses import dataclass, field
 
 from lerobot.configs import NormalizationMode, PreTrainedConfig
-from lerobot.optim import AdamConfig, DiffuserSchedulerConfig
+from lerobot.optim import AdamWConfig, DiffuserSchedulerConfig
 
 
 @PreTrainedConfig.register_subclass("diffusion")
@@ -159,7 +159,7 @@ class DiffusionConfig(PreTrainedConfig):
     optimizer_lr: float = 1e-4
     optimizer_betas: tuple = (0.95, 0.999)
     optimizer_eps: float = 1e-8
-    optimizer_weight_decay: float = 1e-6
+    optimizer_weight_decay: float = 1e-4
     scheduler_name: str = "cosine"
     scheduler_warmup_steps: int = 500
 
@@ -212,8 +212,8 @@ class DiffusionConfig(PreTrainedConfig):
                 f"by `len(down_dims)`). Got {self.horizon=} and {self.down_dims=}"
             )
 
-    def get_optimizer_preset(self) -> AdamConfig:
-        return AdamConfig(
+    def get_optimizer_preset(self) -> AdamWConfig:
+        return AdamWConfig(
             lr=self.optimizer_lr,
             betas=self.optimizer_betas,
             eps=self.optimizer_eps,

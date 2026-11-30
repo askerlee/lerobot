@@ -82,6 +82,8 @@ class FoldedDiffusionRgbEncoder(nn.Module):
                 for index, grid in enumerate(grids)
             )
         if not self.early_overlay:
+            # If camera overlay is enabled, cameras are divided into different groups.
+            # The features from each camera group are averaged to form a single representation for the group.
             grids = tuple(
                 grids[group[0]]
                 if len(group) == 1
