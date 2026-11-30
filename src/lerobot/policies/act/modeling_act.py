@@ -21,7 +21,7 @@ The majority of changes here involve removing unused code, unifying naming, and 
 
 import math
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from itertools import chain
 from typing import Any
 
@@ -65,12 +65,15 @@ class ACTPolicy(PreTrainedPolicy):
         config.validate_features()
         self.config = config
 
-        self.model = ACT(config)
+        self.model = self._make_model(config)
 
         if config.temporal_ensemble_coeff is not None:
             self.temporal_ensembler = ACTTemporalEnsembler(config.temporal_ensemble_coeff, config.chunk_size)
 
         self.reset()
+
+    def _make_model(self, config: ACTConfig) -> "ACT":
+        return ACT(config)
 
     def get_optim_params(self) -> list[dict[str, Any]]:
         # TODO(aliberts, rcadene): As of now, lr_backbone == lr
@@ -410,7 +413,8 @@ class ACT(nn.Module):
                 "actions must be provided when using the variational objective in training mode."
             )
 
-        batch_size = batch[OBS_IMAGES][0].shape[0] if OBS_IMAGES in batch else batch[OBS_ENV_STATE].shape[0]
+        batch_reference = batch[OBS_IMAGES][0] if OBS_IMAGES in batch else batch[OBS_ENV_STATE]
+        batch_size = batch_reference.shape[0]
 
         # Prepare the latent for input to the transformer encoder.
         if self.config.use_vae and ACTION in batch and self.training:
@@ -439,7 +443,7 @@ class ACT(nn.Module):
             cls_joint_is_pad = torch.full(
                 (batch_size, 2 if self.config.robot_state_feature else 1),
                 False,
-                device=batch[OBS_STATE].device,
+                device=batch_reference.device,
             )
             key_padding_mask = torch.cat(
                 [cls_joint_is_pad, batch["action_is_pad"]], axis=1
@@ -463,7 +467,7 @@ class ACT(nn.Module):
             mu = log_sigma_x2 = None
             # TODO(rcadene, alexander-soare): remove call to `.to` to speedup forward ; precompute and use buffer
             latent_sample = torch.zeros([batch_size, self.config.latent_dim], dtype=torch.float32).to(
-                batch[OBS_STATE].device
+                batch_reference.device
             )
 
         # Prepare transformer encoder inputs.
@@ -480,17 +484,7 @@ class ACT(nn.Module):
             # For a list of images, the H and W may vary but H*W is constant.
             # NOTE: If modifying this section, verify on MPS devices that
             # gradients remain stable (no explosions or NaNs).
-            for img in batch[OBS_IMAGES]:
-                cam_features = self.backbone(img)["feature_map"]
-                cam_pos_embed = self.encoder_cam_feat_pos_embed(cam_features).to(dtype=cam_features.dtype)
-                cam_features = self.encoder_img_feat_input_proj(cam_features)
-
-                # Rearrange features to (sequence, batch, dim).
-                cam_features = einops.rearrange(cam_features, "b c h w -> (h w) b c")
-                cam_pos_embed = einops.rearrange(cam_pos_embed, "b c h w -> (h w) b c")
-
-                # Extend immediately instead of accumulating and concatenating
-                # Convert to list to extend properly
+            for cam_features, cam_pos_embed in self._camera_tokens(batch[OBS_IMAGES]):
                 encoder_in_tokens.extend(list(cam_features))
                 encoder_in_pos_embed.extend(list(cam_pos_embed))
 
@@ -519,6 +513,16 @@ class ACT(nn.Module):
         actions = self.action_head(decoder_out)
 
         return actions, (mu, log_sigma_x2)
+
+    def _camera_tokens(self, images: list[Tensor]) -> Iterator[tuple[Tensor, Tensor]]:
+        for image in images:
+            features = self.backbone(image)["feature_map"]
+            positions = self.encoder_cam_feat_pos_embed(features).to(dtype=features.dtype)
+            features = self.encoder_img_feat_input_proj(features)
+            yield (
+                einops.rearrange(features, "b c h w -> (h w) b c"),
+                einops.rearrange(positions, "b c h w -> (h w) b c"),
+            )
 
 
 class ACTEncoder(nn.Module):

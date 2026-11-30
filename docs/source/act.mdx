@@ -74,6 +74,26 @@ lerobot-train \
 
 If your local computer doesn't have a powerful GPU, you can utilize Google Colab to train your model by following the [ACT training notebook](./notebooks#training-act).
 
+## FoldedACT
+
+To train FoldedACT, use the same command as ACT with `--policy.type=folded_act`.
+It reuses the ACT decoder and processors, with optional Swin attention, camera overlay,
+and spatial folding for images.
+
+- Swin is attention-only by default (`swin_mlp_ratio=0`). Set `--policy.swin_mlp_ratio=4.0` to enable the MLP.
+- Set `--policy.spatial_folding=true` to fold feature grids before the ACT encoder.
+- Set `--policy.camera_overlay=true` to merge two or four cameras in pairs, using the configured image order.
+  Late overlay merges feature grids after Swin and requires matching grid sizes within each group.
+  Add `--policy.early_camera_overlay=true` to stack the RGB channels before the backbone instead;
+  each pair must then have matching image sizes.
+- Set `--policy.four_cams_overlay_ablation=alt-sum` with late overlay to merge `camera_top`, `camera_front`,
+  and `camera_right` while keeping `camera_left` separate.
+
+Standalone experiment scripts should import `FoldedACTConfig` from
+`lerobot.policies.act.configuration_folded_act` and `FoldedACT` or `FoldedACTPolicy` from
+`lerobot.policies.act.modeling_folded_act`. The old standalone module attempts to register
+`folded_act` a second time and cannot be imported alongside the built-in policy.
+
 ## Evaluating ACT
 
 Once training is complete, you can evaluate your ACT policy on your robot with `lerobot-rollout`. The command below runs the policy for 60 seconds without recording anything (`--task` can be skipped for ACT). See [Policy Deployment](./inference) for strategies that record evaluation episodes.

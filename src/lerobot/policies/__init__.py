@@ -16,6 +16,7 @@ from lerobot.utils.action_interpolator import ActionInterpolator as ActionInterp
 from lerobot.utils.feature_spec import FeatureSpec
 
 from .act.configuration_act import ACTConfig as ACTConfig
+from .act.configuration_folded_act import FoldedACTConfig as FoldedACTConfig
 from .chunk import ChunkPolicySpec, ExecutionMode
 from .cosmos3.configuration_cosmos3 import (
     Cosmos3EdgeConfig as Cosmos3EdgeConfig,

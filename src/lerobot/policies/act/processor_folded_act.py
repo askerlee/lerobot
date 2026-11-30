@@ -1,0 +1,3 @@
+from .processor_act import make_act_pre_post_processors
+
+make_folded_act_pre_post_processors = make_act_pre_post_processors
